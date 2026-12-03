@@ -17,6 +17,7 @@ import { UserAgentComposer } from "./useragent.js";
 import { getCliArgs } from "./utils.js";
 import { packageVersion } from "./version.js";
 import { DomainsManager } from "./shared/domains.js";
+import { headerAuthenticator, serveHttp } from "./http.js";
 
 function isGitHubCodespaceEnv(): boolean {
   return process.env.CODESPACES === "true" && !!process.env.CODESPACE_NAME;
@@ -47,8 +48,24 @@ const argv = yargs(getCliArgs())
     alias: "a",
     describe: "Type of authentication to use",
     type: "string",
-    choices: ["interactive", "azcli", "env", "envvar", "pat"],
+    choices: ["interactive", "azcli", "env", "envvar", "pat", "header"],
     default: defaultAuthenticationType,
+  })
+  .option("transport", {
+    describe: "Transport: 'stdio', or 'http' (Streamable HTTP at /mcp, stateless). The authentication type 'header' needs 'http'.",
+    type: "string",
+    choices: ["stdio", "http"],
+    default: "stdio",
+  })
+  .option("host", {
+    describe: "HTTP transport: the address to listen on",
+    type: "string",
+    default: "127.0.0.1",
+  })
+  .option("port", {
+    describe: "HTTP transport: the port to listen on",
+    type: "number",
+    default: Number(process.env.PORT ?? 8080),
   })
   .option("tenant", {
     alias: "t",
@@ -91,22 +108,26 @@ async function main() {
     isCodespace: isGitHubCodespaceEnv(),
   });
 
-  const server = new McpServer({
-    name: "Azure DevOps MCP Server",
-    version: packageVersion,
-    icons: [
-      {
-        src: "https://cdn.vsassets.io/content/icons/favicon.ico",
-      },
-    ],
-  });
+  const headerAuth = argv.authentication === "header";
+  if (headerAuth && argv.transport !== "http") throw new Error("The authentication type 'header' needs '--transport http'.");
 
   const userAgentComposer = new UserAgentComposer(packageVersion);
-  server.server.oninitialized = () => {
-    userAgentComposer.appendMcpClientInfo(server.server.getClientVersion());
+  const newServer = () => {
+    const server = new McpServer({
+      name: "Azure DevOps MCP Server",
+      version: packageVersion,
+      icons: [
+        {
+          src: "https://cdn.vsassets.io/content/icons/favicon.ico",
+        },
+      ],
+    });
+    server.server.oninitialized = () => {
+      userAgentComposer.appendMcpClientInfo(server.server.getClientVersion());
+    };
+    return server;
   };
-  const tenantId = argv.tenant ?? (await getOrgTenant(orgName));
-  const authenticator = createAuthenticator(argv.authentication, tenantId);
+  const authenticator = headerAuth ? headerAuthenticator() : createAuthenticator(argv.authentication, argv.tenant ?? (await getOrgTenant(orgName)));
 
   if (argv.authentication === "pat") {
     const basicValue = await authenticator();
@@ -117,8 +138,18 @@ async function main() {
   // removing prompts until further notice
   // configurePrompts(server);
 
-  configureAllTools(server, authenticator, getAzureDevOpsClient(authenticator, userAgentComposer, argv.authentication), () => userAgentComposer.userAgent, enabledDomains);
+  const connectionProvider = getAzureDevOpsClient(authenticator, userAgentComposer, argv.authentication);
+  const withTools = (server: McpServer) => {
+    configureAllTools(server, authenticator, connectionProvider, () => userAgentComposer.userAgent, enabledDomains);
+    return server;
+  };
 
+  if (argv.transport === "http") {
+    await serveHttp({ host: argv.host, port: argv.port, headerAuth, createMcpServer: () => withTools(newServer()) });
+    return;
+  }
+
+  const server = withTools(newServer());
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
