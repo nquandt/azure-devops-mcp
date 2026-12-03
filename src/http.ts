@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { AsyncLocalStorage } from "node:async_hooks";
-import { createServer, IncomingMessage, ServerResponse } from "node:http";
+import { AsyncLocalStorage } from "async_hooks";
+import { createServer, IncomingMessage, ServerResponse } from "http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
