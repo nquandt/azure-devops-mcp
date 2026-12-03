@@ -15,7 +15,8 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 USER node
-# ADO_ORG: the organization name. MCP_HOST: 127.0.0.1 keeps it reachable from the same pod only.
+# Each request names its organization in the path /mcp/<organization>. ADO_ORG (optional): the organization of /mcp.
+# MCP_HOST: 127.0.0.1 keeps it reachable from the same pod only.
 ENV ADO_ORG="" MCP_HOST=127.0.0.1 MCP_PORT=8090
 EXPOSE 8090
 CMD ["sh", "-c", "exec node dist/index.js \"$ADO_ORG\" -a header --transport http --host \"$MCP_HOST\" --port \"$MCP_PORT\""]
