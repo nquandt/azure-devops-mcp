@@ -17,7 +17,7 @@ import { UserAgentComposer } from "./useragent.js";
 import { getCliArgs } from "./utils.js";
 import { packageVersion } from "./version.js";
 import { DomainsManager } from "./shared/domains.js";
-import { headerAuthenticator, serveHttp } from "./http.js";
+import { headerAuthenticator, requestOrganization, serveHttp } from "./http.js";
 
 function isGitHubCodespaceEnv(): boolean {
   return process.env.CODESPACES === "true" && !!process.env.CODESPACE_NAME;
@@ -28,13 +28,12 @@ const defaultAuthenticationType = isGitHubCodespaceEnv() ? "azcli" : "interactiv
 // Parse command line arguments using yargs
 const argv = yargs(getCliArgs())
   .scriptName("mcp-server-azuredevops")
-  .usage("Usage: $0 <organization> [options]")
+  .usage("Usage: $0 [organization] [options]")
   .version(packageVersion)
-  .command("$0 <organization> [options]", "Azure DevOps MCP Server", (yargs) => {
+  .command("$0 [organization] [options]", "Azure DevOps MCP Server", (yargs) => {
     yargs.positional("organization", {
-      describe: "Azure DevOps organization name",
+      describe: "Azure DevOps organization name. Optional only with '--transport http': there a request names its organization in the path /mcp/<organization>.",
       type: "string",
-      demandOption: true,
     });
   })
   .option("domains", {
@@ -75,8 +74,15 @@ const argv = yargs(getCliArgs())
   .help()
   .parseSync();
 
-export const orgName = argv.organization as string;
-const orgUrl = "https://dev.azure.com/" + orgName;
+/** The organization of the server, or undefined when each HTTP request names its own. */
+const defaultOrgName = (argv.organization as string | undefined) || undefined;
+
+/** The organization of the request that is being handled: from its HTTP path, else the organization of the server. */
+export function orgName(): string {
+  const name = requestOrganization() ?? defaultOrgName;
+  if (!name) throw new Error("No Azure DevOps organization: use the path /mcp/<organization>.");
+  return name;
+}
 
 const domainsManager = new DomainsManager(argv.domains);
 export const enabledDomains = domainsManager.getEnabledDomains();
@@ -87,7 +93,7 @@ function getAzureDevOpsClient(getAzureDevOpsToken: () => Promise<string>, userAg
     // For pat, accessToken is base64("{email}:{token}"). Decode to extract the token part,
     // since getPersonalAccessTokenHandler prepends ":" internally and just needs the raw token.
     const authHandler = authType === "pat" ? getPersonalAccessTokenHandler(Buffer.from(accessToken, "base64").toString("utf8").split(":").slice(1).join(":")) : getBearerHandler(accessToken);
-    const connection = new WebApi(orgUrl, authHandler, undefined, {
+    const connection = new WebApi("https://dev.azure.com/" + orgName(), authHandler, undefined, {
       productName: "AzureDevOps.MCP",
       productVersion: packageVersion,
       userAgent: userAgentComposer.userAgent,
@@ -98,8 +104,7 @@ function getAzureDevOpsClient(getAzureDevOpsToken: () => Promise<string>, userAg
 
 async function main() {
   logger.info("Starting Azure DevOps MCP Server", {
-    organization: orgName,
-    organizationUrl: orgUrl,
+    organization: defaultOrgName,
     authentication: argv.authentication,
     tenant: argv.tenant,
     domains: argv.domains,
@@ -110,6 +115,7 @@ async function main() {
 
   const headerAuth = argv.authentication === "header";
   if (headerAuth && argv.transport !== "http") throw new Error("The authentication type 'header' needs '--transport http'.");
+  if (!defaultOrgName && !(headerAuth && argv.transport === "http")) throw new Error("The organization is required, except with '-a header --transport http'.");
 
   const userAgentComposer = new UserAgentComposer(packageVersion);
   const newServer = () => {
@@ -127,7 +133,7 @@ async function main() {
     };
     return server;
   };
-  const authenticator = headerAuth ? headerAuthenticator() : createAuthenticator(argv.authentication, argv.tenant ?? (await getOrgTenant(orgName)));
+  const authenticator = headerAuth ? headerAuthenticator() : createAuthenticator(argv.authentication, argv.tenant ?? (await getOrgTenant(orgName())));
 
   if (argv.authentication === "pat") {
     const basicValue = await authenticator();
@@ -145,7 +151,7 @@ async function main() {
   };
 
   if (argv.transport === "http") {
-    await serveHttp({ host: argv.host, port: argv.port, headerAuth, createMcpServer: () => withTools(newServer()) });
+    await serveHttp({ host: argv.host, port: argv.port, headerAuth, defaultOrganization: defaultOrgName, createMcpServer: () => withTools(newServer()) });
     return;
   }
 

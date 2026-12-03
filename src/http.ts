@@ -8,8 +8,26 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 
 import { logger } from "./logger.js";
 
-/** The bearer token of the HTTP request that is being handled (authentication type "header"). */
-const requestToken = new AsyncLocalStorage<string>();
+interface RequestContext {
+  /** The bearer token of the request (authentication type "header"). */
+  token?: string;
+  /** The organization of the request: from the path `/mcp/<organization>`, else the default organization. */
+  organization: string;
+}
+
+/** The context of the HTTP request that is being handled. */
+const requestContext = new AsyncLocalStorage<RequestContext>();
+
+/** The organization of the HTTP request that is being handled, if one is being handled. */
+export function requestOrganization(): string | undefined {
+  return requestContext.getStore()?.organization;
+}
+
+/** An Azure DevOps organization name: letters, digits and hyphens, at most 50 characters. */
+const ORGANIZATION = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,48}[A-Za-z0-9])?$/;
+
+/** `/mcp` or `/mcp/<organization>`, with an optional slash at the end. */
+const MCP_PATH = /^\/mcp(?:\/([^/]+))?\/?$/;
 
 /**
  * Authentication type "header": the token comes from the `Authorization: Bearer <token>` header of each HTTP request.
@@ -17,7 +35,7 @@ const requestToken = new AsyncLocalStorage<string>();
  */
 export function headerAuthenticator(): () => Promise<string> {
   return async () => {
-    const token = requestToken.getStore();
+    const token = requestContext.getStore()?.token;
     if (!token) throw new Error("No bearer token in the request.");
     return token;
   };
@@ -35,24 +53,44 @@ function sendJson(response: ServerResponse, status: number, body: unknown, heade
   response.end(JSON.stringify(body));
 }
 
+/** The organization of a request path, or an error status and message. */
+export function organizationOfPath(path: string, defaultOrganization: string | undefined): { organization: string } | { status: number; error: string } {
+  const match = MCP_PATH.exec(path);
+  if (!match) return { status: 404, error: "not found" };
+  let organization = defaultOrganization;
+  if (match[1] !== undefined) {
+    try {
+      organization = decodeURIComponent(match[1]);
+    } catch {
+      return { status: 400, error: "Not a valid organization name." };
+    }
+  }
+  if (!organization) return { status: 404, error: "No organization: use the path /mcp/<organization>." };
+  if (!ORGANIZATION.test(organization)) return { status: 400, error: "Not a valid organization name." };
+  return { organization };
+}
+
 export interface HttpOptions {
   host: string;
   port: number;
   /** When true, each request must have a bearer token, and the tools use it. */
   headerAuth: boolean;
+  /** The organization of the path `/mcp`. Without it, only `/mcp/<organization>` is served. */
+  defaultOrganization?: string;
   /** Makes a new server with all tools for one request (stateless mode). */
   createMcpServer: () => McpServer;
 }
 
 /**
- * Serves MCP over Streamable HTTP at `/mcp`, stateless: each POST gets a new server and transport.
- * `/healthz` answers 200. The server never logs the token.
+ * Serves MCP over Streamable HTTP at `/mcp/<organization>`, and at `/mcp` for the default organization.
+ * Stateless: each POST gets a new server and transport. `/healthz` answers 200. The server never logs the token.
  */
 export async function serveHttp(options: HttpOptions): Promise<void> {
   const httpServer = createServer(async (request, response) => {
     const path = new URL(request.url ?? "/", "http://localhost").pathname;
     if (path === "/healthz") return sendJson(response, 200, { ok: true });
-    if (path !== "/mcp") return sendJson(response, 404, { error: "not found" });
+    const target = organizationOfPath(path, options.defaultOrganization);
+    if ("error" in target) return sendJson(response, target.status, { error: target.error });
     if (request.method !== "POST") {
       return sendJson(response, 405, { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null }, { allow: "POST" });
     }
@@ -75,9 +113,14 @@ export async function serveHttp(options: HttpOptions): Promise<void> {
         if (!response.headersSent) sendJson(response, 500, { jsonrpc: "2.0", error: { code: -32603, message: "Internal error." }, id: null });
       }
     };
-    if (options.headerAuth && token) await requestToken.run(token, handle);
-    else await handle();
+    await requestContext.run({ token: options.headerAuth ? token : undefined, organization: target.organization }, handle);
   });
   await new Promise<void>((resolve) => httpServer.listen(options.port, options.host, resolve));
-  logger.info("Azure DevOps MCP Server listens on HTTP", { host: options.host, port: options.port, path: "/mcp", headerAuth: options.headerAuth });
+  logger.info("Azure DevOps MCP Server listens on HTTP", {
+    host: options.host,
+    port: options.port,
+    path: "/mcp/<organization>",
+    defaultOrganization: options.defaultOrganization,
+    headerAuth: options.headerAuth,
+  });
 }
